@@ -35,7 +35,7 @@ mongoose
 // ── Middleware ────────────────────────────────────────────────────────────────
 const allowedOrigins = process.env.CLIENT_ORIGINS
   ? process.env.CLIENT_ORIGINS.split(',').map((origin) => origin.trim())
-  : ['http://joe-ai-labs.vercel.app', 'https://joeailabs.onrender.com'];
+  : ['https://joe-ai-labs.vercel.app', 'https://joeailabs.onrender.com', 'http://localhost:5173', 'http://localhost:3000'];
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '10mb' }));
@@ -110,6 +110,8 @@ app.use((err, req, res, _next) => {
 
 // ── Start & Socket.IO ────────────────────────────────────────────────────────────
 
+const PORT = process.env.PORT || 5001;
+
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: allowedOrigins, credentials: true },
@@ -131,13 +133,32 @@ io.use((socket, next) => {
   }
 });
 
-// Track online users
-const onlineUsers = new Map();
+// Track online users — count sockets per user so multi-tab sessions don't
+// incorrectly flip presence to offline.
+const onlineUsers = new Map(); // userId -> Set<socketId>
+
+// Helper: verify the socket user is a participant of the conversation.
+// Returns the conversation document if authorized, otherwise null.
+async function getAuthorizedConversation(conversationId, userId) {
+  if (!conversationId) return null;
+  const Conversation = require('./models/Conversation');
+  const conversation = await Conversation.findById(conversationId);
+  if (!conversation) return null;
+  const isParticipant = conversation.participants.some(
+    (p) => p.toString() === userId.toString()
+  );
+  return isParticipant ? conversation : null;
+}
 
 // Main socket namespace for social features
 io.on('connection', (socket) => {
   const userId = socket.userId;
-  onlineUsers.set(userId, socket.id);
+
+  // Presence bookkeeping
+  if (!onlineUsers.has(userId)) {
+    onlineUsers.set(userId, new Set());
+  }
+  onlineUsers.get(userId).add(socket.id);
   socket.join(`user:${userId}`);
   io.emit('presence-update', { userId, online: true });
 
@@ -147,9 +168,11 @@ io.on('connection', (socket) => {
       const { conversationId, text } = data;
       if (!conversationId || !text?.trim()) return;
 
-      const Conversation = require('./models/Conversation');
-      const conversation = await Conversation.findById(conversationId);
-      if (!conversation) return;
+      const conversation = await getAuthorizedConversation(conversationId, userId);
+      if (!conversation) {
+        socket.emit('error', { message: 'Not authorized for this conversation' });
+        return;
+      }
 
       const message = await Message.create({
         conversationId,
@@ -167,7 +190,7 @@ io.on('connection', (socket) => {
       const populated = await message.populate('sender', 'username avatar');
 
       conversation.participants.forEach(p => {
-        if (p.toString() !== userId) {
+        if (p.toString() !== userId.toString()) {
           io.to(`user:${p}`).emit('send-message', { message: populated, conversationId });
         }
       });
@@ -177,34 +200,71 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('typing-start', (data) => {
-    const { conversationId } = data;
-    socket.to(`conversation:${conversationId}`).emit('typing-start', { userId, conversationId });
+  socket.on('typing-start', async (data) => {
+    try {
+      const { conversationId } = data;
+      const conversation = await getAuthorizedConversation(conversationId, userId);
+      if (!conversation) return;
+      socket.to(`conversation:${conversationId}`).emit('typing-start', { userId, conversationId });
+    } catch (err) {
+      console.error('Socket typing-start error:', err.message);
+    }
   });
 
-  socket.on('typing-stop', (data) => {
-    const { conversationId } = data;
-    socket.to(`conversation:${conversationId}`).emit('typing-stop', { userId, conversationId });
+  socket.on('typing-stop', async (data) => {
+    try {
+      const { conversationId } = data;
+      const conversation = await getAuthorizedConversation(conversationId, userId);
+      if (!conversation) return;
+      socket.to(`conversation:${conversationId}`).emit('typing-stop', { userId, conversationId });
+    } catch (err) {
+      console.error('Socket typing-stop error:', err.message);
+    }
   });
 
   socket.on('message-read', async (data) => {
     try {
       const { messageId, conversationId } = data;
+      if (!messageId || !conversationId) return;
+
+      // Authorize before mutating
+      const conversation = await getAuthorizedConversation(conversationId, userId);
+      if (!conversation) {
+        socket.emit('error', { message: 'Not authorized for this conversation' });
+        return;
+      }
+
       const msg = await Message.findById(messageId);
-      if (msg && !msg.readBy.includes(userId)) {
+      // Ensure the message belongs to the conversation the user is authorized for
+      if (!msg || msg.conversationId.toString() !== conversationId.toString()) return;
+
+      if (!msg.readBy.some((id) => id.toString() === userId.toString())) {
         msg.readBy.push(userId);
         msg.readAt = new Date();
         await msg.save();
-        socket.to(`conversation:${conversationId}`).emit('message-read', { messageId, conversationId, readBy: userId });
+        socket.to(`conversation:${conversationId}`).emit('message-read', {
+          messageId,
+          conversationId,
+          readBy: userId,
+        });
       }
     } catch (err) {
       console.error('Socket message-read error:', err.message);
     }
   });
 
-  // ── Join conversation room ──
-  socket.on('join-conversation', (conversationId) => {
-    socket.join(`conversation:${conversationId}`);
+  // ── Join / leave conversation room ──
+  socket.on('join-conversation', async (conversationId) => {
+    try {
+      const conversation = await getAuthorizedConversation(conversationId, userId);
+      if (!conversation) {
+        socket.emit('error', { message: 'Not authorized for this conversation' });
+        return;
+      }
+      socket.join(`conversation:${conversationId}`);
+    } catch (err) {
+      console.error('Socket join-conversation error:', err.message);
+    }
   });
 
   socket.on('leave-conversation', (conversationId) => {
@@ -212,8 +272,14 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
-    onlineUsers.delete(userId);
-    io.emit('presence-update', { userId, online: false });
+    const sockets = onlineUsers.get(userId);
+    if (sockets) {
+      sockets.delete(socket.id);
+      if (sockets.size === 0) {
+        onlineUsers.delete(userId);
+        io.emit('presence-update', { userId, online: false });
+      }
+    }
   });
 });
 
@@ -234,7 +300,6 @@ server.on('error', (err) => {
   console.error('Server error:', err.message);
 });
 
-const PORT = process.env.PORT || 5001;
 mongoose.connection.once('open', () => {
-  server.listen(PORT, () => console.log(`🚀 JOEAILABS API running on port ${PORT}`));
+  server.listen(PORT, '0.0.0.0', () => console.log(`🚀 JOEAILABS API running on port ${PORT}`));
 });
