@@ -35,7 +35,7 @@ mongoose
 // ── Middleware ────────────────────────────────────────────────────────────────
 const allowedOrigins = process.env.CLIENT_ORIGINS
   ? process.env.CLIENT_ORIGINS.split(',').map((origin) => origin.trim())
-  : ['http://localhost:5173', 'http://localhost:3000'];
+  : ['http://joe-ai-labs.vercel.app', 'https://joeailabs.onrender.com'];
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '10mb' }));
